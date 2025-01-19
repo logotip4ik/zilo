@@ -1,0 +1,55 @@
+const std = @import("std");
+const Editor = @import("./editor.zig");
+
+const c = std.posix;
+
+fn settermios(term: c.termios) void {
+    c.tcsetattr(c.STDIN_FILENO, c.TCSA.FLUSH, term) catch {
+        std.debug.print("failed setting new termios\n", .{});
+        std.process.exit(1);
+    };
+}
+
+fn gettermios() c.termios {
+    return c.tcgetattr(c.STDIN_FILENO) catch {
+        std.debug.print("failed reading termios\n", .{});
+        std.process.exit(1);
+    };
+}
+
+fn enableRawMode(term: c.termios) void {
+    var raw = term;
+
+    raw.iflag.BRKINT = false;
+    raw.iflag.ICRNL = false; // disable translation of ctrl+m to new line
+    raw.iflag.INPCK = false;
+    raw.iflag.ISTRIP = false;
+    raw.iflag.IXON = false; // disable ctrl+s/q
+
+    // this option was breaking zig output and probably more
+    // raw.oflag.OPOST = false; // turn off translation of \n -> \r\n
+
+    raw.cflag.CSIZE = .CS8;
+
+    raw.lflag.ECHO = false;
+    raw.lflag.ICANON = false;
+    raw.lflag.IEXTEN = false; // disable ctrl+v
+    // idk why but this option breaks terminal session after wards, ctrl+c is not pressable ?
+    // raw.lflag.ISIG = false;
+
+    raw.cc[@intFromEnum(c.V.MIN)] = 0;
+    raw.cc[@intFromEnum(c.V.TIME)] = 1;
+
+    settermios(raw);
+}
+
+pub fn main() !void {
+    const origTerm = gettermios();
+    enableRawMode(origTerm);
+    defer {
+        settermios(origTerm);
+    }
+
+    var editor = Editor.init();
+    editor.loop();
+}
