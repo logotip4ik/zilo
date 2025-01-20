@@ -3,7 +3,15 @@ const build_options = @import("build_options");
 
 const c = std.posix;
 const Self = @This();
+const Dir = enum {
+    Up,
+    Right,
+    Down,
+    Left,
+};
 
+cx: u16,
+cy: u16,
 screen_cols: u16,
 screen_rows: u16,
 buffered: std.io.BufferedWriter(4096, @TypeOf(std.io.getStdOut().writer())),
@@ -16,15 +24,35 @@ fn withEscape(comptime bytes: []const u8) []const u8 {
     return std.fmt.comptimePrint("\x1b[{s}", .{bytes});
 }
 
-pub fn readKey() u8 {
+pub fn moveCuror(self: *Self, dir: Dir) void {
+    switch (dir) {
+        .Up => {
+            if (self.cy == 0) {
+                return;
+            }
+
+            self.cy = @max(self.cy - 1, 0);
+        },
+
+        .Right => self.cx = @min(self.cx + 1, self.screen_cols),
+        .Down => self.cy = @min(self.cy + 1, self.screen_rows),
+
+        .Left => {
+            if (self.cx == 0) {
+                return;
+            }
+
+            self.cx = @max(self.cx - 1, 0);
+        },
+    }
+}
+
+pub fn readKey() error{WouldBlock}!u8 {
     var buf: [1]u8 = undefined;
 
     while (true) {
         const nread = c.read(c.STDIN_FILENO, &buf) catch |err| switch (err) {
-            error.WouldBlock => {
-                std.debug.print("something very wierd happed during read\r\n", .{});
-                std.process.exit(1);
-            },
+            error.WouldBlock => return error.WouldBlock,
             else => 0,
         };
 
@@ -36,17 +64,29 @@ pub fn readKey() u8 {
     return buf[0];
 }
 
-pub fn processKeypress(self: *Self) void {
-    const char = readKey();
+pub fn processKeypress(self: *Self) bool {
+    const char = readKey() catch {
+        std.debug.print("failed reading input with 'WouldBlock' error\r\n", .{});
+        return false;
+    };
 
     switch (char) {
         withCtrlKey('q') => {
             self.write(withEscape("2J"));
             self.write(withEscape("H"));
-            std.process.exit(0);
+            self.buffered.flush() catch unreachable;
+            return false;
         },
+
+        'h' => self.moveCuror(.Left),
+        'j' => self.moveCuror(.Down),
+        'k' => self.moveCuror(.Up),
+        'l' => self.moveCuror(.Right),
+
         else => {},
     }
+
+    return true;
 }
 
 pub fn write(self: *Self, comptime bytes: []const u8) void {
@@ -80,7 +120,7 @@ pub fn getCursorPosition() !struct { u16, u16 } {
         10,
     ) catch return error.InvalidNumber;
 
-    _ = readKey();
+    _ = readKey() catch {};
 
     return .{ rows, cols };
 }
@@ -118,7 +158,9 @@ pub fn refreshScreen(self: *Self) void {
 
     self.editorDrawRows();
 
-    self.write("\x1b[H");
+    const writer = self.buffered.writer();
+    writer.print(withEscape("{d};{d}H"), .{ self.cy + 1, self.cx + 1 }) catch unreachable;
+
     self.write(withEscape("?25h"));
 }
 
@@ -139,10 +181,12 @@ pub fn init() Self {
     const writer = stdout.writer();
     const buffered = std.io.bufferedWriter(writer);
 
-    return .{
+    return Self{
         .screen_cols = winsize.ws_col,
         .screen_rows = winsize.ws_row,
         .buffered = buffered,
+        .cx = 0,
+        .cy = 0,
     };
 }
 
@@ -151,6 +195,9 @@ pub fn loop(self: *Self) void {
         self.refreshScreen();
         self.buffered.flush() catch unreachable;
 
-        self.processKeypress();
+        const shouldContinue = self.processKeypress();
+        if (!shouldContinue) {
+            break;
+        }
     }
 }
