@@ -34,8 +34,8 @@ pub fn moveCuror(self: *Self, dir: Dir) void {
             self.cy = @max(self.cy - 1, 0);
         },
 
-        .Right => self.cx = @min(self.cx + 1, self.screen_cols),
-        .Down => self.cy = @min(self.cy + 1, self.screen_rows),
+        .Right => self.cx = @min(self.cx + 1, self.screen_cols - 1),
+        .Down => self.cy = @min(self.cy + 1, self.screen_rows - 1),
 
         .Left => {
             if (self.cx == 0) {
@@ -47,8 +47,22 @@ pub fn moveCuror(self: *Self, dir: Dir) void {
     }
 }
 
-pub fn readKey() error{WouldBlock}!u8 {
-    var buf: [1]u8 = undefined;
+const EditorKeys = enum(u16) {
+    Up = 1000,
+    Left,
+    Right,
+    Down,
+};
+
+const keyMap = .{
+    .{ .seq = "\x1b[A", .translated = EditorKeys.Up },
+    .{ .seq = "\x1b[B", .translated = EditorKeys.Down },
+    .{ .seq = "\x1b[C", .translated = EditorKeys.Right },
+    .{ .seq = "\x1b[D", .translated = EditorKeys.Left },
+};
+
+pub fn readKey() error{WouldBlock}!u16 {
+    var buf: [3]u8 = undefined;
 
     while (true) {
         const nread = c.read(c.STDIN_FILENO, &buf) catch |err| switch (err) {
@@ -57,7 +71,15 @@ pub fn readKey() error{WouldBlock}!u8 {
         };
 
         if (nread == 1) {
+            return buf[0];
+        } else if (nread != 0) {
             break;
+        }
+    }
+
+    inline for (keyMap) |item| {
+        if (std.mem.eql(u8, &buf, item.seq)) {
+            return @intFromEnum(item.translated);
         }
     }
 
@@ -85,6 +107,15 @@ pub fn processKeypress(self: *Self) bool {
 
         else => {},
     }
+
+    if (std.meta.intToEnum(EditorKeys, char)) |key| {
+        switch (key) {
+            .Up => self.moveCuror(.Up),
+            .Right => self.moveCuror(.Right),
+            .Down => self.moveCuror(.Down),
+            .Left => self.moveCuror(.Left),
+        }
+    } else |_| {}
 
     return true;
 }
