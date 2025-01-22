@@ -44,12 +44,27 @@ fn enableRawMode(term: c.termios) void {
 }
 
 pub fn main() !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    const alloc = arena.allocator();
+    defer arena.deinit();
+
+    const args = try std.process.argsAlloc(alloc);
+    defer std.process.argsFree(alloc, args);
+
     const origTerm = gettermios();
     enableRawMode(origTerm);
     defer {
         settermios(origTerm);
     }
 
-    var editor = Editor.init();
+    var editor = Editor.init(alloc);
+    defer editor.deinit();
+
+    if (args.len > 1) blk: {
+        const file = std.fs.cwd().openFile(args[1], .{}) catch break :blk;
+
+        try editor.open(file);
+    }
+
     editor.loop();
 }
