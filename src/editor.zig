@@ -2,6 +2,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 
 const c = std.posix;
+
 const Self = @This();
 const Dir = enum {
     Up,
@@ -9,24 +10,81 @@ const Dir = enum {
     Down,
     Left,
 };
+const TAB_SIZE = 8;
 
 const ERow = struct {
+    alloc: std.mem.Allocator,
     chars: []u8,
-    len: u16,
+    render: []u8,
 
-    pub fn value(self: ERow) []const u8 {
-        return self.chars[0..self.len];
+    pub fn init(alloc: std.mem.Allocator, line: []const u8) !ERow {
+        const chars = try alloc.dupe(u8, line);
+
+        const tabs_count = std.mem.count(u8, chars, "\t") * TAB_SIZE - 1;
+        const render = try alloc.alloc(u8, chars.len + tabs_count);
+
+        var renderI: u16 = 0;
+        for (chars) |char| {
+            if (char == '\t') {
+                var j: u8 = 0;
+                while (j < 8) : (j += 1) {
+                    render[renderI] = ' ';
+
+                    renderI += 1;
+                }
+            } else {
+                render[renderI] = char;
+                renderI += 1;
+            }
+        }
+
+        return ERow{
+            .alloc = alloc,
+            .chars = chars,
+            .render = render,
+        };
+    }
+
+    pub fn cxToRx(self: ERow, cx: u16) u16 {
+        var rx: u16 = 0;
+
+        for (0..cx) |i| {
+            if (i > self.chars.len - 1) {
+                return rx;
+            }
+
+            if (self.chars[i] == '\t') {
+                rx += TAB_SIZE;
+            } else {
+                rx += 1;
+            }
+        }
+
+        return rx;
+    }
+
+    pub fn deinit(self: ERow) void {
+        self.alloc.free(self.chars);
+        self.alloc.free(self.render);
     }
 };
 
 alloc: std.mem.Allocator,
+
 cx: u16,
 cy: u16,
+
+rx: u16,
+
 screen_cols: u16,
 screen_rows: u16,
+
 buffered: std.io.BufferedWriter(4096, @TypeOf(std.io.getStdOut().writer())),
+
 rows: std.ArrayList(ERow),
+
 row_offset: u16,
+col_offset: u16,
 
 fn withCtrlKey(comptime char: u8) u8 {
     return char & std.ascii.control_code.us;
@@ -36,28 +94,49 @@ fn withEscape(comptime bytes: []const u8) []const u8 {
     return std.fmt.comptimePrint("\x1b[{s}", .{bytes});
 }
 
+fn getCurrentRow(self: Self) ?ERow {
+    if (self.cy >= self.rows.items.len) {
+        return null;
+    }
+
+    return self.rows.items[self.cy];
+}
+
 pub fn moveCuror(self: *Self, dir: Dir) void {
     switch (dir) {
-        .Up => {
+        .Up => blk: {
             if (self.cy == 0) {
-                return;
+                break :blk;
             }
 
             self.cy = @max(self.cy - 1, 0);
         },
 
-        .Right => self.cx = @min(self.cx + 1, self.screen_cols - 1),
-        .Down => {
-            self.cy = @min(self.cy + 1, @max(self.screen_rows - 1, self.rows.items.len - 1));
+        .Right => {
+            if (self.getCurrentRow()) |row| {
+                if (self.cx < row.chars.len) {
+                    self.cx += 1;
+                }
+            }
         },
 
-        .Left => {
+        .Down => {
+            self.cy = @min(self.cy + 1, self.rows.items.len - 1);
+        },
+
+        .Left => blk: {
             if (self.cx == 0) {
-                return;
+                break :blk;
             }
 
             self.cx = @max(self.cx - 1, 0);
         },
+    }
+
+    if (self.getCurrentRow()) |row| {
+        if (self.cx >= row.chars.len) {
+            self.cx = @intCast(row.chars.len);
+        }
     }
 }
 
@@ -78,12 +157,11 @@ pub fn open(self: *Self, file: std.fs.File) !void {
 
         const row = self.rows.addOneAssumeCapacity();
 
-        row.chars = try self.alloc.dupe(u8, line);
-        row.len = @intCast(line.len);
+        row.* = try ERow.init(self.alloc, line);
 
         // we still want to show empty lines
         if (line.len > 1 and line[line.len - 1] == '\r') {
-            row.len -= 1;
+            row.chars.len -= 1;
         }
     }
 }
@@ -161,6 +239,12 @@ pub fn processKeypress(self: *Self) bool {
         'j' => self.moveCuror(.Down),
         'k' => self.moveCuror(.Up),
         'l' => self.moveCuror(.Right),
+        '0' => self.cx = 0,
+        '$' => {
+            if (self.getCurrentRow()) |row| {
+                self.cx = @intCast(row.chars.len - 1);
+            }
+        },
 
         else => {},
     }
@@ -226,7 +310,7 @@ pub fn getCursorPosition() !struct { u16, u16 } {
     return .{ rows, cols };
 }
 
-pub fn editorDrawRows(self: *Self) void {
+pub fn drawRows(self: *Self) void {
     var y: u8 = 0;
 
     const rows = self.rows.items;
@@ -237,7 +321,7 @@ pub fn editorDrawRows(self: *Self) void {
         if (filerow >= rows.len) {
             self.write("~");
 
-            if (y == self.screen_rows / 2) {
+            if (rows.len == 0 and y == self.screen_rows / 2) {
                 const welcomeMessage = std.fmt.comptimePrint("Zilo editor - {d}.{d}.{d}", .{
                     build_options.version.major,
                     build_options.version.minor,
@@ -251,7 +335,13 @@ pub fn editorDrawRows(self: *Self) void {
                 ) catch unreachable;
             }
         } else {
-            self.write(rows[filerow].value());
+            const row = rows[filerow].render;
+            const start = self.col_offset;
+            const end = @min(row.len, self.screen_cols + self.col_offset);
+
+            if (start < row.len) {
+                self.write(row[start..end]);
+            }
         }
 
         self.write(withEscape("K"));
@@ -263,10 +353,21 @@ pub fn editorDrawRows(self: *Self) void {
 }
 
 fn scroll(self: *Self) void {
+    self.rx = 0;
+    if (self.getCurrentRow()) |row| {
+        self.rx = row.cxToRx(self.cx);
+    }
+
     if (self.cy < self.row_offset) {
         self.row_offset = self.cy;
     } else if (self.cy >= self.row_offset + self.screen_rows) {
         self.row_offset = self.cy - self.screen_rows + 1;
+    }
+
+    if (self.rx < self.col_offset) {
+        self.col_offset = self.rx;
+    } else if (self.rx >= self.col_offset + self.screen_cols) {
+        self.col_offset = self.rx - self.screen_cols + 1;
     }
 }
 
@@ -276,12 +377,12 @@ pub fn refreshScreen(self: *Self) void {
     self.write(withEscape("?25l"));
     self.write(withEscape("H"));
 
-    self.editorDrawRows();
+    self.drawRows();
 
     const writer = self.buffered.writer();
     writer.print(withEscape("{d};{d}H"), .{
         self.cy + 1 - self.row_offset,
-        self.cx + 1,
+        self.rx + 1 - self.col_offset,
     }) catch unreachable;
 
     self.write(withEscape("?25h"));
@@ -310,16 +411,19 @@ pub fn init(alloc: std.mem.Allocator) Self {
         .buffered = buffered,
         .cx = 0,
         .cy = 0,
+        .rx = 0,
         .alloc = alloc,
         .rows = std.ArrayList(ERow).init(alloc),
         .row_offset = 0,
+        .col_offset = 0,
     };
 }
 
 pub fn deinit(self: Self) void {
     for (self.rows.items) |item| {
-        self.alloc.free(item.chars);
+        item.deinit();
     }
+
     self.rows.deinit();
 }
 
