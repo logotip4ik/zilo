@@ -15,37 +15,17 @@ const TAB_SIZE = 8;
 const ERow = struct {
     alloc: std.mem.Allocator,
     chars: []u8,
-    render: []u8,
 
     pub fn init(alloc: std.mem.Allocator, line: []const u8) !ERow {
         const chars = try alloc.dupe(u8, line);
 
-        const tabs_count = std.mem.count(u8, chars, "\t") * TAB_SIZE - 1;
-        const render = try alloc.alloc(u8, chars.len + tabs_count);
-
-        var renderI: u16 = 0;
-        for (chars) |char| {
-            if (char == '\t') {
-                var j: u8 = 0;
-                while (j < 8) : (j += 1) {
-                    render[renderI] = ' ';
-
-                    renderI += 1;
-                }
-            } else {
-                render[renderI] = char;
-                renderI += 1;
-            }
-        }
-
         return ERow{
             .alloc = alloc,
             .chars = chars,
-            .render = render,
         };
     }
 
-    pub fn cxToRx(self: ERow, cx: u16) u16 {
+    pub fn cxWithTabs(self: ERow, cx: u16) u16 {
         var rx: u16 = 0;
 
         for (0..cx) |i| {
@@ -65,7 +45,6 @@ const ERow = struct {
 
     pub fn deinit(self: ERow) void {
         self.alloc.free(self.chars);
-        self.alloc.free(self.render);
     }
 };
 
@@ -314,6 +293,7 @@ pub fn drawRows(self: *Self) void {
     var y: u8 = 0;
 
     const rows = self.rows.items;
+    const writer = self.buffered.writer();
 
     while (y < self.screen_rows) : (y += 1) {
         const filerow = y + self.row_offset;
@@ -335,12 +315,19 @@ pub fn drawRows(self: *Self) void {
                 ) catch unreachable;
             }
         } else {
-            const row = rows[filerow].render;
+            const row = rows[filerow].chars;
             const start = self.col_offset;
             const end = @min(row.len, self.screen_cols + self.col_offset);
 
             if (start < row.len) {
-                self.write(row[start..end]);
+                const chars = row[start..end];
+                for (chars) |char| {
+                    if (char == '\t') {
+                        writer.writeByteNTimes(' ', TAB_SIZE) catch unreachable;
+                    } else {
+                        writer.writeByte(char) catch unreachable;
+                    }
+                }
             }
         }
 
@@ -353,9 +340,10 @@ pub fn drawRows(self: *Self) void {
 }
 
 fn scroll(self: *Self) void {
-    self.rx = 0;
     if (self.getCurrentRow()) |row| {
-        self.rx = row.cxToRx(self.cx);
+        self.rx = row.cxWithTabs(self.cx);
+    } else {
+        self.rx = 0;
     }
 
     if (self.cy < self.row_offset) {
