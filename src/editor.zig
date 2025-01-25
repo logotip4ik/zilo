@@ -150,7 +150,9 @@ const EditorKeys = enum(u16) {
     Left,
     Right,
     Down,
+    CtrlB,
     CtrlD,
+    CtrlF,
     CtrlU,
 };
 
@@ -162,7 +164,9 @@ const keyMap = .{
 };
 
 const shortcutsMap = .{
+    .{ .shortcut = 2, .translated = EditorKeys.CtrlB },
     .{ .shortcut = 4, .translated = EditorKeys.CtrlD },
+    .{ .shortcut = 6, .translated = EditorKeys.CtrlF },
     .{ .shortcut = 21, .translated = EditorKeys.CtrlU },
 };
 
@@ -176,9 +180,6 @@ pub fn readKey() error{WouldBlock}!u16 {
         };
 
         if (nread == 1) {
-            // std.debug.print("{any}\r\n", .{buf});
-            // std.process.exit(0);
-
             inline for (shortcutsMap) |item| {
                 if (buf[0] == item.shortcut) {
                     return @intFromEnum(item.translated);
@@ -234,10 +235,12 @@ pub fn processKeypress(self: *Self) bool {
             .Right => self.moveCuror(.Right),
             .Down => self.moveCuror(.Down),
             .Left => self.moveCuror(.Left),
+
             .CtrlD => {
                 const halfTheScreen = self.screen_rows / 2;
                 self.cy = @min(self.rows.items.len - 1, self.cy + halfTheScreen);
             },
+
             .CtrlU => {
                 const halfTheScreen = self.screen_rows / 2;
 
@@ -247,8 +250,25 @@ pub fn processKeypress(self: *Self) bool {
                     self.cy = @max(0, self.cy - halfTheScreen);
                 }
             },
+
+            .CtrlF => {
+                const twoThirds = self.screen_rows / 3 * 2;
+                self.cy = @min(self.rows.items.len - 1, self.cy + twoThirds);
+            },
+
+            .CtrlB => {
+                const twoThirds = self.screen_rows / 3 * 2;
+                if (self.cy < twoThirds) {
+                    self.cy = 0;
+                } else {
+                    self.cy = @max(0, self.cy - twoThirds);
+                }
+            },
         }
     } else |_| {}
+
+    // std.debug.print("{d}\r\n", .{char});
+    // return false;
 
     return true;
 }
@@ -333,9 +353,7 @@ pub fn drawRows(self: *Self) void {
 
         self.write(withEscape("K"));
 
-        if (y != self.screen_rows - 1) {
-            self.write("\r\n");
-        }
+        self.write("\r\n");
     }
 }
 
@@ -383,7 +401,7 @@ pub fn init(alloc: std.mem.Allocator) Self {
     if (winsize_res == -1 or winsize.ws_col == 0) {
         _ = c.write(c.STDOUT_FILENO, comptime withEscape("999C") ++ withEscape("999B")) catch unreachable;
 
-        const position = getCursorPosition() catch .{ 1, 1 };
+        const position = getCursorPosition() catch .{ 2, 2 };
 
         winsize.ws_row = position[0];
         winsize.ws_col = position[1];
@@ -395,7 +413,7 @@ pub fn init(alloc: std.mem.Allocator) Self {
 
     return Self{
         .screen_cols = winsize.ws_col,
-        .screen_rows = winsize.ws_row,
+        .screen_rows = winsize.ws_row - 1,
         .buffered = buffered,
         .cx = 0,
         .cy = 0,
