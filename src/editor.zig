@@ -29,7 +29,7 @@ const ERow = struct {
         var rx: u16 = 0;
 
         for (0..cx) |i| {
-            if (i > self.chars.len - 1) {
+            if (i >= self.chars.len) {
                 return rx;
             }
 
@@ -110,12 +110,6 @@ pub fn moveCuror(self: *Self, dir: Dir) void {
 
             self.cx = @max(self.cx - 1, 0);
         },
-    }
-
-    if (self.getCurrentRow()) |row| {
-        if (self.cx >= row.chars.len) {
-            self.cx = @intCast(row.chars.len);
-        }
     }
 }
 
