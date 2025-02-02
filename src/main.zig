@@ -46,6 +46,10 @@ pub fn main() !void {
     const alloc = arena.allocator();
     defer arena.deinit();
 
+    // var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    // const alloc = gpa.allocator();
+    // defer _ = gpa.deinit();
+
     const args = try std.process.argsAlloc(alloc);
     defer std.process.argsFree(alloc, args);
 
@@ -63,6 +67,8 @@ pub fn main() !void {
 
         try editor.open(file);
     }
+
+    editor.setStatusMessage("CTRL+Q to exit");
 
     editor.loop();
 }

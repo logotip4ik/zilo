@@ -10,6 +10,10 @@ const Dir = enum {
     Down,
     Left,
 };
+const State = enum {
+    Normal,
+    Insert,
+};
 const TAB_SIZE = 8;
 
 const ERow = struct {
@@ -43,12 +47,28 @@ const ERow = struct {
         return rx;
     }
 
+    pub fn insert(self: *ERow, at: u16, char: u8) !void {
+        self.chars = try self.alloc.realloc(self.chars, self.chars.len + 1);
+
+        if (at == self.chars.len - 1) {
+            self.chars[at] = char;
+        } else {
+            const source = self.chars[at .. self.chars.len - 1];
+            const dest = self.chars[at + 1 .. self.chars.len];
+
+            std.mem.copyBackwards(u8, dest, source);
+
+            self.chars[at] = char;
+        }
+    }
+
     pub fn deinit(self: ERow) void {
         self.alloc.free(self.chars);
     }
 };
 
 alloc: std.mem.Allocator,
+mode: State,
 
 cx: u16,
 cy: u16,
@@ -65,6 +85,9 @@ rows: std.ArrayList(ERow),
 row_offset: u16,
 col_offset: u16,
 
+status_message: []const u8,
+can_clear_status: bool,
+
 fn withCtrlKey(comptime char: u8) u8 {
     return char & std.ascii.control_code.us;
 }
@@ -73,12 +96,12 @@ fn withEscape(comptime bytes: []const u8) []const u8 {
     return std.fmt.comptimePrint("\x1b[{s}", .{bytes});
 }
 
-fn getCurrentRow(self: Self) ?ERow {
+fn getCurrentRow(self: Self) ?*ERow {
     if (self.cy >= self.rows.items.len) {
         return null;
     }
 
-    return self.rows.items[self.cy];
+    return &self.rows.items[self.cy];
 }
 
 pub fn moveCuror(self: *Self, dir: Dir) void {
@@ -129,13 +152,12 @@ pub fn open(self: *Self, file: std.fs.File) !void {
         }
 
         const row = self.rows.addOneAssumeCapacity();
+        const lineEnd = if (line.len > 1 and line[line.len - 1] == '\r') line.len - 1 else line.len;
 
-        row.* = try ERow.init(self.alloc, line);
+        row.* = try ERow.init(self.alloc, line[0..lineEnd]);
 
-        // we still want to show empty lines
-        if (line.len > 1 and line[line.len - 1] == '\r') {
-            row.chars.len -= 1;
-        }
+        // row.*.chars = try self.alloc.dupe(u8, line[0..lineEnd]);
+        // row.*.alloc = self.alloc;
     }
 }
 
@@ -145,9 +167,11 @@ const EditorKeys = enum(u16) {
     Right,
     Down,
     CtrlB,
+    CtrlC,
     CtrlD,
     CtrlF,
     CtrlU,
+    Escape,
 };
 
 const keyMap = .{
@@ -159,9 +183,11 @@ const keyMap = .{
 
 const shortcutsMap = .{
     .{ .shortcut = 2, .translated = EditorKeys.CtrlB },
+    .{ .shortcut = 3, .translated = EditorKeys.CtrlC },
     .{ .shortcut = 4, .translated = EditorKeys.CtrlD },
     .{ .shortcut = 6, .translated = EditorKeys.CtrlF },
     .{ .shortcut = 21, .translated = EditorKeys.CtrlU },
+    .{ .shortcut = 27, .translated = EditorKeys.Escape },
 };
 
 pub fn readKey() error{WouldBlock}!u16 {
@@ -195,11 +221,33 @@ pub fn readKey() error{WouldBlock}!u16 {
     return buf[0];
 }
 
+fn setMode(self: *Self, comptime mode: State) void {
+    self.mode = mode;
+    self.setStatusMessage(std.fmt.comptimePrint("Mode: {s}", .{@tagName(mode)}));
+}
+
 pub fn processKeypress(self: *Self) bool {
     const char = readKey() catch {
         std.debug.print("failed reading input with 'WouldBlock' error\r\n", .{});
         return false;
     };
+
+    if (self.mode == .Insert) {
+        if (std.meta.intToEnum(EditorKeys, char)) |key| {
+            switch (key) {
+                .Up => self.moveCuror(.Up),
+                .Right => self.moveCuror(.Right),
+                .Down => self.moveCuror(.Down),
+                .Left => self.moveCuror(.Left),
+                .CtrlC, .Escape => self.setMode(.Normal),
+                else => {},
+            }
+        } else |_| {
+            self.insertChar(@intCast(char));
+        }
+
+        return true;
+    }
 
     switch (char) {
         withCtrlKey('q') => {
@@ -209,27 +257,28 @@ pub fn processKeypress(self: *Self) bool {
             return false;
         },
 
+        'i' => self.setMode(.Insert),
         'h' => self.moveCuror(.Left),
         'j' => self.moveCuror(.Down),
         'k' => self.moveCuror(.Up),
         'l' => self.moveCuror(.Right),
         '0' => self.cx = 0,
+        'A' => {
+            if (self.getCurrentRow()) |row| {
+                self.cx = @intCast(row.chars.len);
+                self.setMode(.Insert);
+            }
+        },
         '$' => {
             if (self.getCurrentRow()) |row| {
                 self.cx = @intCast(row.chars.len - 1);
             }
         },
-
         else => {},
     }
 
     if (std.meta.intToEnum(EditorKeys, char)) |key| {
         switch (key) {
-            .Up => self.moveCuror(.Up),
-            .Right => self.moveCuror(.Right),
-            .Down => self.moveCuror(.Down),
-            .Left => self.moveCuror(.Left),
-
             .CtrlD => {
                 const halfTheScreen = self.screen_rows / 2;
                 self.cy = @min(self.rows.items.len - 1, self.cy + halfTheScreen);
@@ -258,13 +307,30 @@ pub fn processKeypress(self: *Self) bool {
                     self.cy = @max(0, self.cy - twoThirds);
                 }
             },
+            else => {},
         }
     } else |_| {}
 
+    return true;
     // std.debug.print("{d}\r\n", .{char});
     // return false;
+}
 
-    return true;
+fn insertChar(self: *Self, char: u8) void {
+    if (self.getCurrentRow()) |row| {
+        row.insert(
+            @min(self.cx, row.chars.len),
+            char,
+        ) catch @panic("can't insert char");
+    } else {
+        const row = self.rows.addOne() catch @panic("out of memory");
+
+        row.* = ERow.init(self.alloc, "") catch @panic("can't create ERow");
+
+        row.insert(self.cx, char) catch @panic("can't insert char");
+    }
+
+    self.cx += 1;
 }
 
 pub fn write(self: *Self, bytes: []const u8) void {
@@ -351,6 +417,33 @@ pub fn drawRows(self: *Self) void {
     }
 }
 
+fn drawStatusBar(self: *Self) void {
+    const max_line_len = 24;
+
+    const writer = self.buffered.writer();
+
+    if (self.status_message.len > 0) {
+        self.write(self.status_message);
+    }
+
+    var line_buf: [max_line_len]u8 = undefined;
+    const line = std.fmt.bufPrint(&line_buf, "{d}:{d}", .{
+        self.cy + 1,
+        self.rows.items.len,
+    }) catch @panic("needs bigger buffer to display line length");
+
+    var width = self.screen_cols - self.status_message.len;
+    if (width > max_line_len) {
+        width -= max_line_len;
+    }
+
+    std.fmt.formatBuf(line, .{
+        .alignment = .right,
+        .fill = ' ',
+        .width = width,
+    }, writer) catch unreachable;
+}
+
 fn scroll(self: *Self) void {
     if (self.getCurrentRow()) |row| {
         self.rx = row.cxWithTabs(self.cx);
@@ -378,6 +471,7 @@ pub fn refreshScreen(self: *Self) void {
     self.write(withEscape("H"));
 
     self.drawRows();
+    self.drawStatusBar();
 
     const writer = self.buffered.writer();
     writer.print(withEscape("{d};{d}H"), .{
@@ -386,6 +480,11 @@ pub fn refreshScreen(self: *Self) void {
     }) catch unreachable;
 
     self.write(withEscape("?25h"));
+}
+
+pub fn setStatusMessage(self: *Self, message: []const u8) void {
+    self.status_message = message;
+    self.can_clear_status = false;
 }
 
 pub fn init(alloc: std.mem.Allocator) Self {
@@ -406,16 +505,20 @@ pub fn init(alloc: std.mem.Allocator) Self {
     const buffered = std.io.bufferedWriter(writer);
 
     return Self{
+        .alloc = alloc,
+        .mode = .Normal,
+
         .screen_cols = winsize.ws_col,
         .screen_rows = winsize.ws_row - 1,
         .buffered = buffered,
         .cx = 0,
         .cy = 0,
         .rx = 0,
-        .alloc = alloc,
         .rows = std.ArrayList(ERow).init(alloc),
         .row_offset = 0,
         .col_offset = 0,
+        .status_message = "",
+        .can_clear_status = true,
     };
 }
 
@@ -435,6 +538,12 @@ pub fn loop(self: *Self) void {
         const shouldContinue = self.processKeypress();
         if (!shouldContinue) {
             break;
+        }
+
+        if (self.can_clear_status) {
+            self.status_message = "";
+        } else {
+            self.can_clear_status = true;
         }
     }
 }
