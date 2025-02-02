@@ -19,21 +19,36 @@ const TAB_SIZE = 8;
 const ERow = struct {
     alloc: std.mem.Allocator,
     chars: []u8,
+    /// this is true chars len, we will use chars.len as capacity
+    len: u16,
 
     pub fn init(alloc: std.mem.Allocator, line: []const u8) !ERow {
+        if (line.len == 0) {
+            return ERow{
+                .alloc = alloc,
+                .chars = try alloc.alloc(u8, 16),
+                .len = 0,
+            };
+        }
+
         const chars = try alloc.dupe(u8, line);
 
         return ERow{
             .alloc = alloc,
             .chars = chars,
+            .len = @intCast(chars.len),
         };
+    }
+
+    pub fn value(self: ERow) []const u8 {
+        return self.chars[0..self.len];
     }
 
     pub fn cxWithTabs(self: ERow, cx: u16) u16 {
         var rx: u16 = 0;
 
         for (0..cx) |i| {
-            if (i >= self.chars.len) {
+            if (i >= self.len) {
                 return rx;
             }
 
@@ -48,24 +63,47 @@ const ERow = struct {
     }
 
     pub fn insert(self: *ERow, at: u16, char: u8) !void {
-        self.chars = try self.alloc.realloc(self.chars, self.chars.len + 1);
-
-        if (at == self.chars.len - 1) {
-            self.chars[at] = char;
-        } else {
-            const source = self.chars[at .. self.chars.len - 1];
-            const dest = self.chars[at + 1 .. self.chars.len];
-
-            std.mem.copyBackwards(u8, dest, source);
-
-            self.chars[at] = char;
+        if (self.len + 1 > self.chars.len) {
+            const new_size: u32 = @intFromFloat(@as(f32, @floatFromInt(self.chars.len)) * 1.5);
+            self.chars = try self.alloc.realloc(self.chars, new_size);
         }
+
+        if (at != self.len) {
+            std.mem.copyBackwards(u8, self.chars[at + 1 .. self.len + 1], self.chars[at..self.len]);
+        }
+
+        self.chars[at] = char;
+        self.len += 1;
+    }
+
+    pub fn remove(self: *ERow, at: u16) void {
+        std.mem.copyForwards(u8, self.chars[at .. self.len - 1], self.chars[at + 1 .. self.len]);
+        self.len -= 1;
     }
 
     pub fn deinit(self: ERow) void {
         self.alloc.free(self.chars);
     }
 };
+
+test {
+    const testing = std.testing;
+
+    var row = try ERow.init(testing.allocator, "co");
+    defer row.deinit();
+
+    try row.insert(1, 'r');
+    try testing.expectEqualStrings("cro", row.value());
+
+    try row.insert(3, 'p');
+    try testing.expectEqualStrings("crop", row.value());
+
+    row.remove(0);
+    try testing.expectEqualStrings("rop", row.value());
+
+    row.remove(2);
+    try testing.expectEqualStrings("ro", row.value());
+}
 
 alloc: std.mem.Allocator,
 mode: State,
@@ -116,7 +154,7 @@ pub fn moveCuror(self: *Self, dir: Dir) void {
 
         .Right => {
             if (self.getCurrentRow()) |row| {
-                if (self.cx < row.chars.len) {
+                if (self.cx < row.len) {
                     self.cx += 1;
                 }
             }
@@ -155,9 +193,6 @@ pub fn open(self: *Self, file: std.fs.File) !void {
         const lineEnd = if (line.len > 1 and line[line.len - 1] == '\r') line.len - 1 else line.len;
 
         row.* = try ERow.init(self.alloc, line[0..lineEnd]);
-
-        // row.*.chars = try self.alloc.dupe(u8, line[0..lineEnd]);
-        // row.*.alloc = self.alloc;
     }
 }
 
@@ -171,6 +206,8 @@ const EditorKeys = enum(u16) {
     CtrlD,
     CtrlF,
     CtrlU,
+    Enter,
+    Backspace,
     Escape,
 };
 
@@ -187,6 +224,8 @@ const shortcutsMap = .{
     .{ .shortcut = 4, .translated = EditorKeys.CtrlD },
     .{ .shortcut = 6, .translated = EditorKeys.CtrlF },
     .{ .shortcut = 21, .translated = EditorKeys.CtrlU },
+    .{ .shortcut = 13, .translated = EditorKeys.Enter },
+    .{ .shortcut = 127, .translated = EditorKeys.Backspace },
     .{ .shortcut = 27, .translated = EditorKeys.Escape },
 };
 
@@ -240,6 +279,7 @@ pub fn processKeypress(self: *Self) bool {
                 .Down => self.moveCuror(.Down),
                 .Left => self.moveCuror(.Left),
                 .CtrlC, .Escape => self.setMode(.Normal),
+                .Backspace => self.removeChar(),
                 else => {},
             }
         } else |_| {
@@ -265,13 +305,13 @@ pub fn processKeypress(self: *Self) bool {
         '0' => self.cx = 0,
         'A' => {
             if (self.getCurrentRow()) |row| {
-                self.cx = @intCast(row.chars.len);
+                self.cx = @intCast(row.len);
                 self.setMode(.Insert);
             }
         },
         '$' => {
             if (self.getCurrentRow()) |row| {
-                self.cx = @intCast(row.chars.len - 1);
+                self.cx = @intCast(row.len - 1);
             }
         },
         else => {},
@@ -312,6 +352,7 @@ pub fn processKeypress(self: *Self) bool {
     } else |_| {}
 
     return true;
+
     // std.debug.print("{d}\r\n", .{char});
     // return false;
 }
@@ -319,7 +360,7 @@ pub fn processKeypress(self: *Self) bool {
 fn insertChar(self: *Self, char: u8) void {
     if (self.getCurrentRow()) |row| {
         row.insert(
-            @min(self.cx, row.chars.len),
+            @min(self.cx, row.len),
             char,
         ) catch @panic("can't insert char");
     } else {
@@ -331,6 +372,15 @@ fn insertChar(self: *Self, char: u8) void {
     }
 
     self.cx += 1;
+}
+
+fn removeChar(self: *Self) void {
+    if (self.getCurrentRow()) |row| {
+        if (self.cx != 0) {
+            self.cx -= 1;
+            row.remove(self.cx);
+        }
+    }
 }
 
 pub fn write(self: *Self, bytes: []const u8) void {
@@ -395,7 +445,7 @@ pub fn drawRows(self: *Self) void {
                 ) catch unreachable;
             }
         } else {
-            const row = rows[filerow].chars;
+            const row = rows[filerow].value();
             const start = self.col_offset;
             const end = @min(row.len, self.screen_cols + self.col_offset);
 
