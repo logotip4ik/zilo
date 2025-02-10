@@ -126,6 +126,11 @@ col_offset: u16,
 status_message: []const u8,
 can_clear_status: bool,
 
+file_handle: ?std.fs.File,
+// filename: []const u8,
+
+var status_message_buf: [128]u8 = undefined;
+
 fn withCtrlKey(comptime char: u8) u8 {
     return char & std.ascii.control_code.us;
 }
@@ -174,7 +179,47 @@ pub fn moveCuror(self: *Self, dir: Dir) void {
     }
 }
 
-pub fn open(self: *Self, file: std.fs.File) !void {
+/// caller owns the memory
+pub fn rowsToString(alloc: std.mem.Allocator, rows: []const ERow) ![]const u8 {
+    var total_len: u16 = 0;
+    for (rows) |row| {
+        total_len += row.len + 2;
+    }
+
+    const buf = try alloc.alloc(u8, total_len);
+    var wrote: u16 = 0;
+
+    for (rows) |row| {
+        const end = wrote + row.len;
+        @memcpy(buf[wrote..end], row.value());
+        buf[end] = '\r';
+        buf[end + 1] = '\n';
+        wrote = end + 2;
+    }
+
+    return buf;
+}
+
+test "rowsToString" {
+    const testing = std.testing;
+
+    const rows = [_]ERow{
+        try ERow.init(testing.allocator, "help"),
+        try ERow.init(testing.allocator, "me"),
+    };
+    defer {
+        for (rows) |row| {
+            row.deinit();
+        }
+    }
+
+    const string = try rowsToString(testing.allocator, &rows);
+    defer testing.allocator.free(string);
+
+    try testing.expectEqualStrings("help\r\nme\r\n", string);
+}
+
+pub fn openFile(self: *Self, file: std.fs.File) !void {
     const contents = try file.readToEndAlloc(self.alloc, 64000);
     defer self.alloc.free(contents);
 
@@ -194,6 +239,42 @@ pub fn open(self: *Self, file: std.fs.File) !void {
 
         row.* = try ERow.init(self.alloc, line[0..lineEnd]);
     }
+
+    self.file_handle = file;
+}
+
+pub fn saveFile(self: *Self) void {
+    if (self.file_handle) |file| {
+        self.setStatusMessage("saving file...");
+
+        const new_contents = rowsToString(self.alloc, self.rows.items) catch {
+            self.setStatusMessage("can't save file'");
+            return;
+        };
+        defer self.alloc.free(new_contents);
+
+        file.seekTo(0) catch {
+            self.setStatusMessage("unable to seek to the start of the file");
+            return;
+        };
+
+        file.setEndPos(new_contents.len) catch {
+            self.setStatusMessage("unable to shrink file to new contents size");
+            return;
+        };
+
+        file.writeAll(new_contents) catch {
+            self.setStatusMessage("can't write contents to file'");
+            return;
+        };
+
+        const string = std.fmt.bufPrint(
+            &status_message_buf,
+            "{d} bytes writen to file",
+            .{new_contents.len},
+        ) catch unreachable;
+        self.setStatusMessage(string);
+    }
 }
 
 const EditorKeys = enum(u16) {
@@ -201,12 +282,6 @@ const EditorKeys = enum(u16) {
     Left,
     Right,
     Down,
-    CtrlB,
-    CtrlC,
-    CtrlD,
-    CtrlF,
-    CtrlU,
-    Enter,
     Backspace,
     Escape,
 };
@@ -219,12 +294,6 @@ const keyMap = .{
 };
 
 const shortcutsMap = .{
-    .{ .shortcut = 2, .translated = EditorKeys.CtrlB },
-    .{ .shortcut = 3, .translated = EditorKeys.CtrlC },
-    .{ .shortcut = 4, .translated = EditorKeys.CtrlD },
-    .{ .shortcut = 6, .translated = EditorKeys.CtrlF },
-    .{ .shortcut = 21, .translated = EditorKeys.CtrlU },
-    .{ .shortcut = 13, .translated = EditorKeys.Enter },
     .{ .shortcut = 127, .translated = EditorKeys.Backspace },
     .{ .shortcut = 27, .translated = EditorKeys.Escape },
 };
@@ -278,12 +347,14 @@ pub fn processKeypress(self: *Self) bool {
                 .Right => self.moveCuror(.Right),
                 .Down => self.moveCuror(.Down),
                 .Left => self.moveCuror(.Left),
-                .CtrlC, .Escape => self.setMode(.Normal),
+                .Escape => self.setMode(.Normal),
                 .Backspace => self.removeChar(),
-                else => {},
             }
         } else |_| {
-            self.insertChar(@intCast(char));
+            switch (char) {
+                withCtrlKey('c') => self.setMode(.Normal),
+                else => self.insertChar(@intCast(char)),
+            }
         }
 
         return true;
@@ -296,6 +367,37 @@ pub fn processKeypress(self: *Self) bool {
             self.buffered.flush() catch unreachable;
             return false;
         },
+
+        withCtrlKey('d') => {
+            const halfTheScreen = self.screen_rows / 2;
+            self.cy = @min(self.rows.items.len - 1, self.cy + halfTheScreen);
+        },
+
+        withCtrlKey('u') => {
+            const halfTheScreen = self.screen_rows / 2;
+
+            if (self.cy < halfTheScreen) {
+                self.cy = 0;
+            } else {
+                self.cy = @max(0, self.cy - halfTheScreen);
+            }
+        },
+
+        withCtrlKey('f') => {
+            const twoThirds = self.screen_rows / 3 * 2;
+            self.cy = @min(self.rows.items.len - 1, self.cy + twoThirds);
+        },
+
+        withCtrlKey('b') => {
+            const twoThirds = self.screen_rows / 3 * 2;
+            if (self.cy < twoThirds) {
+                self.cy = 0;
+            } else {
+                self.cy = @max(0, self.cy - twoThirds);
+            }
+        },
+
+        withCtrlKey('s') => self.saveFile(),
 
         'i' => self.setMode(.Insert),
         'h' => self.moveCuror(.Left),
@@ -314,39 +416,17 @@ pub fn processKeypress(self: *Self) bool {
                 self.cx = @intCast(row.len - 1);
             }
         },
+        '\r' => {
+            const nextRowIdx = self.cy + 1;
+            if (nextRowIdx < self.rows.items.len) {
+                self.cy += 1;
+            }
+        },
         else => {},
     }
 
     if (std.meta.intToEnum(EditorKeys, char)) |key| {
         switch (key) {
-            .CtrlD => {
-                const halfTheScreen = self.screen_rows / 2;
-                self.cy = @min(self.rows.items.len - 1, self.cy + halfTheScreen);
-            },
-
-            .CtrlU => {
-                const halfTheScreen = self.screen_rows / 2;
-
-                if (self.cy < halfTheScreen) {
-                    self.cy = 0;
-                } else {
-                    self.cy = @max(0, self.cy - halfTheScreen);
-                }
-            },
-
-            .CtrlF => {
-                const twoThirds = self.screen_rows / 3 * 2;
-                self.cy = @min(self.rows.items.len - 1, self.cy + twoThirds);
-            },
-
-            .CtrlB => {
-                const twoThirds = self.screen_rows / 3 * 2;
-                if (self.cy < twoThirds) {
-                    self.cy = 0;
-                } else {
-                    self.cy = @max(0, self.cy - twoThirds);
-                }
-            },
             else => {},
         }
     } else |_| {}
@@ -560,15 +640,22 @@ pub fn init(alloc: std.mem.Allocator) Self {
 
         .screen_cols = winsize.ws_col,
         .screen_rows = winsize.ws_row - 1,
+
         .buffered = buffered,
+
         .cx = 0,
         .cy = 0,
         .rx = 0,
-        .rows = std.ArrayList(ERow).init(alloc),
+
         .row_offset = 0,
         .col_offset = 0,
+
+        .rows = std.ArrayList(ERow).init(alloc),
+
         .status_message = "",
         .can_clear_status = true,
+
+        .file_handle = null,
     };
 }
 
@@ -590,10 +677,15 @@ pub fn loop(self: *Self) void {
             break;
         }
 
-        if (self.can_clear_status) {
-            self.status_message = "";
-        } else {
-            self.can_clear_status = true;
-        }
+        // TODO: maybe more sophisticated logic
+        // if (self.can_clear_status) {
+        //     self.status_message = "";
+        // } else {
+        //     self.can_clear_status = true;
+        // }
+    }
+
+    if (self.file_handle) |file| {
+        file.close();
     }
 }

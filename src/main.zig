@@ -63,9 +63,12 @@ pub fn main() !void {
     defer editor.deinit();
 
     if (args.len > 1) blk: {
-        const file = std.fs.cwd().openFile(args[1], .{}) catch break :blk;
+        const file = std.fs.cwd().openFile(args[1], .{ .mode = .read_write }) catch {
+            editor.setStatusMessage("can't open file'");
+            break :blk;
+        };
 
-        try editor.open(file);
+        try editor.openFile(file);
     }
 
     editor.setStatusMessage("CTRL+Q to exit");
