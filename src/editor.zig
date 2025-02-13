@@ -15,6 +15,7 @@ const State = enum {
     Insert,
 };
 const TAB_SIZE = 8;
+const QUIT_TIMES = 1;
 
 const ERow = struct {
     alloc: std.mem.Allocator,
@@ -128,6 +129,9 @@ can_clear_status: bool,
 
 file_handle: ?std.fs.File,
 // filename: []const u8,
+
+dirty: u8,
+quit_times: u8,
 
 var status_message_buf: [128]u8 = undefined;
 
@@ -274,6 +278,8 @@ pub fn saveFile(self: *Self) void {
             .{new_contents.len},
         ) catch unreachable;
         self.setStatusMessage(string);
+
+        self.dirty = 0;
     }
 }
 
@@ -331,7 +337,7 @@ pub fn readKey() error{WouldBlock}!u16 {
 
 fn setMode(self: *Self, comptime mode: State) void {
     self.mode = mode;
-    self.setStatusMessage(std.fmt.comptimePrint("Mode: {s}", .{@tagName(mode)}));
+    self.setStatusMessage(std.fmt.comptimePrint("-- {s} --", .{@tagName(mode)}));
 }
 
 pub fn processKeypress(self: *Self) bool {
@@ -353,7 +359,13 @@ pub fn processKeypress(self: *Self) bool {
         } else |_| {
             switch (char) {
                 withCtrlKey('c') => self.setMode(.Normal),
-                else => self.insertChar(@intCast(char)),
+                else => blk: {
+                    if (char > std.math.maxInt(u8) or !std.ascii.isPrint(@intCast(char))) {
+                        break :blk;
+                    }
+
+                    self.insertChar(@intCast(char));
+                },
             }
         }
 
@@ -362,10 +374,16 @@ pub fn processKeypress(self: *Self) bool {
 
     switch (char) {
         withCtrlKey('q') => {
-            self.write(withEscape("2J"));
-            self.write(withEscape("H"));
-            self.buffered.flush() catch unreachable;
-            return false;
+            if (self.dirty == 0 or self.quit_times >= QUIT_TIMES) {
+                self.write(withEscape("2J"));
+                self.write(withEscape("H"));
+                self.buffered.flush() catch unreachable;
+                return false;
+            } else {
+                self.quit_times += 1;
+                self.setStatusMessage("You have unsaved changes. To exit press CTRL+Q once again.");
+                return true;
+            }
         },
 
         withCtrlKey('d') => {
@@ -425,6 +443,8 @@ pub fn processKeypress(self: *Self) bool {
         else => {},
     }
 
+    self.quit_times = 0;
+
     if (std.meta.intToEnum(EditorKeys, char)) |key| {
         switch (key) {
             else => {},
@@ -452,6 +472,7 @@ fn insertChar(self: *Self, char: u8) void {
     }
 
     self.cx += 1;
+    self.dirty += 1;
 }
 
 fn removeChar(self: *Self) void {
@@ -572,6 +593,11 @@ fn drawStatusBar(self: *Self) void {
         .fill = ' ',
         .width = width,
     }, writer) catch unreachable;
+
+    if (self.dirty != 0) {
+        // include space before to separate from lines
+        _ = writer.write(" (modified)") catch unreachable;
+    }
 }
 
 fn scroll(self: *Self) void {
@@ -656,6 +682,9 @@ pub fn init(alloc: std.mem.Allocator) Self {
         .can_clear_status = true,
 
         .file_handle = null,
+
+        .dirty = 0,
+        .quit_times = 0,
     };
 }
 
@@ -676,13 +705,6 @@ pub fn loop(self: *Self) void {
         if (!shouldContinue) {
             break;
         }
-
-        // TODO: maybe more sophisticated logic
-        // if (self.can_clear_status) {
-        //     self.status_message = "";
-        // } else {
-        //     self.can_clear_status = true;
-        // }
     }
 
     if (self.file_handle) |file| {
