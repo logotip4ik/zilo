@@ -82,6 +82,20 @@ const ERow = struct {
         self.len -= 1;
     }
 
+    pub fn appendString(self: *ERow, string: []const u8) !void {
+        const required_size = self.len + string.len;
+        if (required_size > self.chars.len) {
+            var new_size: u32 = @intFromFloat(@as(f32, @floatFromInt(self.chars.len)) * 1.5);
+            while (new_size < required_size) {
+                new_size = @intFromFloat(@as(f32, @floatFromInt(new_size)) * 1.5);
+            }
+            self.chars = try self.alloc.realloc(self.chars, new_size);
+        }
+
+        @memcpy(self.chars[self.len .. self.len + string.len], string);
+        self.len += @intCast(string.len);
+    }
+
     pub fn deinit(self: ERow) void {
         self.alloc.free(self.chars);
     }
@@ -104,6 +118,9 @@ test {
 
     row.remove(2);
     try testing.expectEqualStrings("ro", row.value());
+
+    try row.appendString("help");
+    try testing.expectEqualStrings("rohelp", row.value());
 }
 
 alloc: std.mem.Allocator,
@@ -359,6 +376,7 @@ pub fn processKeypress(self: *Self) bool {
         } else |_| {
             switch (char) {
                 withCtrlKey('c') => self.setMode(.Normal),
+                withCtrlKey('h') => self.removeChar(),
                 else => blk: {
                     if (char > std.math.maxInt(u8) or !std.ascii.isPrint(@intCast(char))) {
                         break :blk;
@@ -476,12 +494,28 @@ fn insertChar(self: *Self, char: u8) void {
 }
 
 fn removeChar(self: *Self) void {
-    if (self.getCurrentRow()) |row| {
-        if (self.cx != 0) {
-            self.cx -= 1;
-            row.remove(self.cx);
-        }
+    if (self.cy == 0 and self.cx == 0) {
+        return;
     }
+
+    if (self.cx != 0) {
+        const row = self.getCurrentRow() orelse return;
+
+        self.cx -= 1;
+        row.remove(self.cx);
+    } else {
+        const row = self.rows.orderedRemove(self.cy);
+
+        const lineAbove = &self.rows.items[self.cy - 1];
+
+        self.cx = lineAbove.len;
+        self.cy -= 1;
+
+        lineAbove.appendString(row.value()) catch @panic("can't append strings anymore'");
+        row.deinit();
+    }
+
+    self.dirty += 1;
 }
 
 pub fn write(self: *Self, bytes: []const u8) void {
