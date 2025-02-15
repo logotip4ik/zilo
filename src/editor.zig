@@ -1,127 +1,15 @@
 const std = @import("std");
 const build_options = @import("build_options");
+const constants = @import("./constants.zig");
+const ERow = @import("./row.zig");
 
 const c = std.posix;
+const State = constants.State;
+const Dir = constants.Dir;
+const QUIT_TIMES = constants.QUIT_TIMES;
+const TAB_SIZE = constants.TAB_SIZE;
 
 const Self = @This();
-const Dir = enum {
-    Up,
-    Right,
-    Down,
-    Left,
-};
-const State = enum {
-    Normal,
-    Insert,
-};
-const TAB_SIZE = 8;
-const QUIT_TIMES = 1;
-
-const ERow = struct {
-    alloc: std.mem.Allocator,
-    chars: []u8,
-    /// this is true chars len, we will use chars.len as capacity
-    len: u16,
-
-    pub fn init(alloc: std.mem.Allocator, line: []const u8) !ERow {
-        if (line.len == 0) {
-            return ERow{
-                .alloc = alloc,
-                .chars = try alloc.alloc(u8, 16),
-                .len = 0,
-            };
-        }
-
-        const chars = try alloc.dupe(u8, line);
-
-        return ERow{
-            .alloc = alloc,
-            .chars = chars,
-            .len = @intCast(chars.len),
-        };
-    }
-
-    pub fn value(self: ERow) []const u8 {
-        return self.chars[0..self.len];
-    }
-
-    pub fn cxWithTabs(self: ERow, cx: u16) u16 {
-        var rx: u16 = 0;
-
-        for (0..cx) |i| {
-            if (i >= self.len) {
-                return rx;
-            }
-
-            if (self.chars[i] == '\t') {
-                rx += TAB_SIZE;
-            } else {
-                rx += 1;
-            }
-        }
-
-        return rx;
-    }
-
-    pub fn insert(self: *ERow, at: u16, char: u8) !void {
-        if (self.len + 1 > self.chars.len) {
-            const new_size: u32 = @intFromFloat(@as(f32, @floatFromInt(self.chars.len)) * 1.5);
-            self.chars = try self.alloc.realloc(self.chars, new_size);
-        }
-
-        if (at != self.len) {
-            std.mem.copyBackwards(u8, self.chars[at + 1 .. self.len + 1], self.chars[at..self.len]);
-        }
-
-        self.chars[at] = char;
-        self.len += 1;
-    }
-
-    pub fn remove(self: *ERow, at: u16) void {
-        std.mem.copyForwards(u8, self.chars[at .. self.len - 1], self.chars[at + 1 .. self.len]);
-        self.len -= 1;
-    }
-
-    pub fn appendString(self: *ERow, string: []const u8) !void {
-        const required_size = self.len + string.len;
-        if (required_size > self.chars.len) {
-            var new_size: u32 = @intFromFloat(@as(f32, @floatFromInt(self.chars.len)) * 1.5);
-            while (new_size < required_size) {
-                new_size = @intFromFloat(@as(f32, @floatFromInt(new_size)) * 1.5);
-            }
-            self.chars = try self.alloc.realloc(self.chars, new_size);
-        }
-
-        @memcpy(self.chars[self.len .. self.len + string.len], string);
-        self.len += @intCast(string.len);
-    }
-
-    pub fn deinit(self: ERow) void {
-        self.alloc.free(self.chars);
-    }
-};
-
-test {
-    const testing = std.testing;
-
-    var row = try ERow.init(testing.allocator, "co");
-    defer row.deinit();
-
-    try row.insert(1, 'r');
-    try testing.expectEqualStrings("cro", row.value());
-
-    try row.insert(3, 'p');
-    try testing.expectEqualStrings("crop", row.value());
-
-    row.remove(0);
-    try testing.expectEqualStrings("rop", row.value());
-
-    row.remove(2);
-    try testing.expectEqualStrings("ro", row.value());
-
-    try row.appendString("help");
-    try testing.expectEqualStrings("rohelp", row.value());
-}
 
 alloc: std.mem.Allocator,
 mode: State,
@@ -147,7 +35,7 @@ can_clear_status: bool,
 file_handle: ?std.fs.File,
 // filename: []const u8,
 
-dirty: u8,
+dirty: u16,
 quit_times: u8,
 
 var status_message_buf: [128]u8 = undefined;
@@ -307,6 +195,7 @@ const EditorKeys = enum(u16) {
     Down,
     Backspace,
     Escape,
+    Enter,
 };
 
 const keyMap = .{
@@ -319,6 +208,7 @@ const keyMap = .{
 const shortcutsMap = .{
     .{ .shortcut = 127, .translated = EditorKeys.Backspace },
     .{ .shortcut = 27, .translated = EditorKeys.Escape },
+    .{ .shortcut = '\r', .translated = EditorKeys.Enter },
 };
 
 pub fn readKey() error{WouldBlock}!u16 {
@@ -353,6 +243,12 @@ pub fn readKey() error{WouldBlock}!u16 {
 }
 
 fn setMode(self: *Self, comptime mode: State) void {
+    if (mode != .Normal) {
+        if (self.getCurrentRow()) |row| {
+            self.cx = @min(self.cx, row.len);
+        }
+    }
+
     self.mode = mode;
     self.setStatusMessage(std.fmt.comptimePrint("-- {s} --", .{@tagName(mode)}));
 }
@@ -372,6 +268,10 @@ pub fn processKeypress(self: *Self) bool {
                 .Left => self.moveCuror(.Left),
                 .Escape => self.setMode(.Normal),
                 .Backspace => self.removeChar(),
+                .Enter => {
+                    self.insertNewLine(self.cx, self.cy + 1);
+                    self.cy += 1;
+                },
             }
         } else |_| {
             switch (char) {
@@ -441,6 +341,21 @@ pub fn processKeypress(self: *Self) bool {
         'k' => self.moveCuror(.Up),
         'l' => self.moveCuror(.Right),
         '0' => self.cx = 0,
+        'o' => {
+            if (self.getCurrentRow()) |row| {
+                self.insertNewLine(row.len, self.cy + 1);
+                self.cy += 1;
+
+                self.setMode(.Insert);
+            }
+        },
+        'O' => {
+            if (self.getCurrentRow()) |row| {
+                self.insertNewLine(row.len, self.cy);
+
+                self.setMode(.Insert);
+            }
+        },
         'A' => {
             if (self.getCurrentRow()) |row| {
                 self.cx = @intCast(row.len);
@@ -477,10 +392,7 @@ pub fn processKeypress(self: *Self) bool {
 
 fn insertChar(self: *Self, char: u8) void {
     if (self.getCurrentRow()) |row| {
-        row.insert(
-            @min(self.cx, row.len),
-            char,
-        ) catch @panic("can't insert char");
+        row.insert(self.cx, char) catch @panic("can't insert char");
     } else {
         const row = self.rows.addOne() catch @panic("out of memory");
 
@@ -493,6 +405,25 @@ fn insertChar(self: *Self, char: u8) void {
     self.dirty += 1;
 }
 
+fn insertNewLine(self: *Self, x: u16, y: u16) void {
+    var current_row = self.getCurrentRow() orelse return;
+
+    if (x < current_row.len) {
+        const value_to_move = current_row.value()[x..];
+        const row = ERow.init(self.alloc, value_to_move) catch unreachable;
+        current_row.remove(x, @intCast(value_to_move.len));
+        // It's important to insert at the end because it will invalidate pointer to `current_row`
+        // which will cause segmentation faults.
+        self.rows.insert(y, row) catch unreachable;
+    } else {
+        const row = ERow.init(self.alloc, "") catch unreachable;
+        self.rows.insert(y, row) catch unreachable;
+    }
+
+    self.dirty += 1;
+    self.cx = 0;
+}
+
 fn removeChar(self: *Self) void {
     if (self.cy == 0 and self.cx == 0) {
         return;
@@ -502,7 +433,7 @@ fn removeChar(self: *Self) void {
         const row = self.getCurrentRow() orelse return;
 
         self.cx -= 1;
-        row.remove(self.cx);
+        row.remove(self.cx, 1);
     } else {
         const row = self.rows.orderedRemove(self.cy);
 
