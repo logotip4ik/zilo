@@ -6,7 +6,7 @@ const ERow = @import("./row.zig");
 const c = std.posix;
 const State = constants.State;
 const Dir = constants.Dir;
-const QUIT_TIMES = constants.QUIT_TIMES;
+const Command = constants.Command;
 const TAB_SIZE = constants.TAB_SIZE;
 
 const Self = @This();
@@ -36,9 +36,8 @@ file_handle: ?std.fs.File,
 // filename: []const u8,
 
 dirty: u16,
-quit_times: u8,
 
-var status_message_buf: [128]u8 = undefined;
+var status_message_buf: [256]u8 = undefined;
 
 fn withCtrlKey(comptime char: u8) u8 {
     return char & std.ascii.control_code.us;
@@ -153,39 +152,82 @@ pub fn openFile(self: *Self, file: std.fs.File) !void {
 }
 
 pub fn saveFile(self: *Self) void {
-    if (self.file_handle) |file| {
-        self.setStatusMessage("saving file...");
+    const file = self.file_handle orelse return;
 
-        const new_contents = rowsToString(self.alloc, self.rows.items) catch {
-            self.setStatusMessage("can't save file'");
-            return;
-        };
-        defer self.alloc.free(new_contents);
+    self.setStatusMessage("saving file...");
 
-        file.seekTo(0) catch {
-            self.setStatusMessage("unable to seek to the start of the file");
-            return;
-        };
+    const new_contents = rowsToString(self.alloc, self.rows.items) catch {
+        self.setStatusMessage("can't save file'");
+        return;
+    };
+    defer self.alloc.free(new_contents);
 
-        file.setEndPos(new_contents.len) catch {
-            self.setStatusMessage("unable to shrink file to new contents size");
-            return;
-        };
+    file.seekTo(0) catch {
+        self.setStatusMessage("unable to seek to the start of the file");
+        return;
+    };
 
-        file.writeAll(new_contents) catch {
-            self.setStatusMessage("can't write contents to file'");
-            return;
-        };
+    file.setEndPos(new_contents.len) catch {
+        self.setStatusMessage("unable to shrink file to new contents size");
+        return;
+    };
 
-        const string = std.fmt.bufPrint(
-            &status_message_buf,
-            "{d} bytes writen to file",
-            .{new_contents.len},
-        ) catch unreachable;
-        self.setStatusMessage(string);
+    file.writeAll(new_contents) catch {
+        self.setStatusMessage("can't write contents to file'");
+        return;
+    };
 
-        self.dirty = 0;
-    }
+    const string = std.fmt.bufPrint(
+        &status_message_buf,
+        "{d} bytes writen to file",
+        .{new_contents.len},
+    ) catch unreachable;
+    self.setStatusMessage(string);
+
+    self.dirty = 0;
+}
+
+pub fn saveFileWithName(self: *Self, name: []const u8) void {
+    const file = std.fs.cwd().createFile(name, .{}) catch |err| {
+        const msg = std.fmt.bufPrint(&status_message_buf, "can't open file for writing: {any}", .{
+            err,
+        }) catch unreachable;
+        self.setStatusMessage(msg);
+        return;
+    };
+    defer file.close();
+
+    self.setStatusMessage("saving file...");
+
+    const new_contents = rowsToString(self.alloc, self.rows.items) catch {
+        self.setStatusMessage("can't save file'");
+        return;
+    };
+    defer self.alloc.free(new_contents);
+
+    file.seekTo(0) catch {
+        self.setStatusMessage("unable to seek to the start of the file");
+        return;
+    };
+
+    file.setEndPos(new_contents.len) catch {
+        self.setStatusMessage("unable to shrink file to new contents size");
+        return;
+    };
+
+    file.writeAll(new_contents) catch {
+        self.setStatusMessage("can't write contents to file'");
+        return;
+    };
+
+    const string = std.fmt.bufPrint(
+        &status_message_buf,
+        "{d} bytes writen to file",
+        .{new_contents.len},
+    ) catch unreachable;
+    self.setStatusMessage(string);
+
+    self.dirty = 0;
 }
 
 const EditorKeys = enum(u16) {
@@ -253,11 +295,142 @@ fn setMode(self: *Self, comptime mode: State) void {
     self.setStatusMessage(std.fmt.comptimePrint("-- {s} --", .{@tagName(mode)}));
 }
 
-pub fn processKeypress(self: *Self) bool {
-    const char = readKey() catch {
-        std.debug.print("failed reading input with 'WouldBlock' error\r\n", .{});
-        return false;
+const command_shortcuts = .{
+    .{ .shortcut = "w", .command = Command.Write },
+    .{ .shortcut = "q", .command = Command.Quit },
+};
+const CommandWithOptions = struct {
+    command: Command,
+    forced: bool,
+    args: ?[]const u8,
+};
+fn getCommand(string: []const u8) ?CommandWithOptions {
+    const command_end = std.mem.indexOfScalar(u8, string, ' ') orelse string.len;
+
+    const is_forced = string[command_end - 1] == '!';
+    const command_string = if (is_forced)
+        string[0 .. command_end - 1]
+    else
+        string[0..command_end];
+
+    var command: ?Command = null;
+
+    inline for (command_shortcuts) |shortcut| {
+        if (std.mem.eql(u8, shortcut.shortcut, command_string)) {
+            command = shortcut.command;
+            break;
+        }
+    }
+
+    if (command == null) {
+        return null;
+    }
+
+    const args = if (command_end != string.len)
+        string[command_end + 1 ..]
+    else
+        null;
+
+    return CommandWithOptions{
+        .command = command.?,
+        .forced = is_forced,
+        .args = args,
     };
+}
+
+test {
+    const testing = std.testing;
+
+    {
+        const command = "w something";
+
+        try testing.expectEqualDeep(CommandWithOptions{
+            .command = .Write,
+            .forced = false,
+            .args = "something",
+        }, getCommand(command));
+    }
+
+    {
+        const command = "q!";
+        try testing.expectEqualDeep(CommandWithOptions{
+            .command = .Quit,
+            .forced = true,
+            .args = null,
+        }, getCommand(command));
+    }
+}
+
+pub fn processCommand(self: *Self, command_string: []const u8) bool {
+    // set mode quietly to prevent status_message overwrite
+    self.mode = .Normal;
+
+    const options = getCommand(command_string) orelse {
+        return true;
+    };
+
+    switch (options.command) {
+        .Write => blk: {
+            const args = options.args orelse {
+                self.saveFile();
+                break :blk;
+            };
+
+            const filename_end = std.mem.indexOfScalar(u8, args, ' ') orelse args.len;
+            const filename = args[0..filename_end];
+
+            self.saveFileWithName(filename);
+        },
+
+        .Quit => {
+            if (self.dirty == 0 or options.forced) {
+                self.write(withEscape("2J"));
+                self.write(withEscape("H"));
+                self.buffered.flush() catch unreachable;
+                return false;
+            } else {
+                self.setStatusMessage("You have unsaved changes. To exit enter :q!");
+                return true;
+            }
+        },
+    }
+
+    return true;
+}
+
+pub fn processKeypress(self: *Self, char: u16) bool {
+    if (self.mode == .Command) {
+        if (std.meta.intToEnum(EditorKeys, char)) |key| {
+            switch (key) {
+                .Escape => self.setMode(.Normal),
+                .Enter => {
+                    return self.processCommand(self.status_message[1..]);
+                },
+                .Backspace => blk: {
+                    if (self.status_message.len == 1) {
+                        self.setMode(.Normal);
+                        break :blk;
+                    }
+                    self.setStatusMessage(self.status_message[0 .. self.status_message.len - 1]);
+                },
+                else => return true,
+            }
+        } else |_| {
+            switch (char) {
+                withCtrlKey('c') => self.setMode(.Normal),
+                else => blk: {
+                    if (char > std.math.maxInt(u8) or !std.ascii.isPrint(@intCast(char))) {
+                        break :blk;
+                    }
+
+                    const printableChar: u8 = @intCast(char);
+                    self.appendToStatusMessage(printableChar);
+                },
+            }
+        }
+
+        return true;
+    }
 
     if (self.mode == .Insert) {
         if (std.meta.intToEnum(EditorKeys, char)) |key| {
@@ -291,19 +464,6 @@ pub fn processKeypress(self: *Self) bool {
     }
 
     switch (char) {
-        withCtrlKey('q') => {
-            if (self.dirty == 0 or self.quit_times >= QUIT_TIMES) {
-                self.write(withEscape("2J"));
-                self.write(withEscape("H"));
-                self.buffered.flush() catch unreachable;
-                return false;
-            } else {
-                self.quit_times += 1;
-                self.setStatusMessage("You have unsaved changes. To exit press CTRL+Q once again.");
-                return true;
-            }
-        },
-
         withCtrlKey('d') => {
             const halfTheScreen = self.screen_rows / 2;
             self.cy = @min(self.rows.items.len - 1, self.cy + halfTheScreen);
@@ -333,14 +493,17 @@ pub fn processKeypress(self: *Self) bool {
             }
         },
 
-        withCtrlKey('s') => self.saveFile(),
-
         'i' => self.setMode(.Insert),
         'h' => self.moveCuror(.Left),
         'j' => self.moveCuror(.Down),
         'k' => self.moveCuror(.Up),
         'l' => self.moveCuror(.Right),
         '0' => self.cx = 0,
+        ':' => {
+            self.setMode(.Command);
+            self.setStatusMessage("");
+            _ = self.processKeypress(char);
+        },
         'o' => {
             if (self.getCurrentRow()) |row| {
                 self.insertNewLine(row.len, self.cy + 1);
@@ -375,8 +538,6 @@ pub fn processKeypress(self: *Self) bool {
         },
         else => {},
     }
-
-    self.quit_times = 0;
 
     if (std.meta.intToEnum(EditorKeys, char)) |key| {
         switch (key) {
@@ -595,10 +756,17 @@ pub fn refreshScreen(self: *Self) void {
     self.drawStatusBar();
 
     const writer = self.buffered.writer();
-    writer.print(withEscape("{d};{d}H"), .{
-        self.cy + 1 - self.row_offset,
-        self.rx + 1 - self.col_offset,
-    }) catch unreachable;
+    if (self.mode == .Command) {
+        writer.print(withEscape("{d};{d}H"), .{
+            self.screen_rows + 1,
+            self.status_message.len + 1,
+        }) catch unreachable;
+    } else {
+        writer.print(withEscape("{d};{d}H"), .{
+            self.cy + 1 - self.row_offset,
+            self.rx + 1 - self.col_offset,
+        }) catch unreachable;
+    }
 
     self.write(withEscape("?25h"));
 }
@@ -606,6 +774,11 @@ pub fn refreshScreen(self: *Self) void {
 pub fn setStatusMessage(self: *Self, message: []const u8) void {
     self.status_message = message;
     self.can_clear_status = false;
+}
+
+pub fn appendToStatusMessage(self: *Self, char: u8) void {
+    status_message_buf[self.status_message.len] = char;
+    self.status_message = status_message_buf[0 .. self.status_message.len + 1];
 }
 
 pub fn init(alloc: std.mem.Allocator) Self {
@@ -649,7 +822,6 @@ pub fn init(alloc: std.mem.Allocator) Self {
         .file_handle = null,
 
         .dirty = 0,
-        .quit_times = 0,
     };
 }
 
@@ -666,7 +838,12 @@ pub fn loop(self: *Self) void {
         self.refreshScreen();
         self.buffered.flush() catch unreachable;
 
-        const shouldContinue = self.processKeypress();
+        const char = readKey() catch {
+            std.debug.print("failed reading input with 'WouldBlock' error\r\n", .{});
+            break;
+        };
+
+        const shouldContinue = self.processKeypress(char);
         if (!shouldContinue) {
             break;
         }
